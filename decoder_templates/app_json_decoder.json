@@ -1,0 +1,25 @@
+{
+  "parser_type": "json_lines",
+  "field_map": {
+    "session_time": "dur",
+    "transport": "proto",
+    "connection_state": "state",
+    "bytes_sent": "sbytes",
+    "bytes_received": "dbytes",
+    "packets_sent": "spkts",
+    "packets_received": "dpkts",
+    "latency_ms": "tcprtt"
+  },
+  "defaults": {
+    "state": "CON",
+    "proto": "tcp"
+  },
+  "value_maps": {
+    "state": {
+      "ok": "CON",
+      "success": "CON",
+      "error": "INT",
+      "failed": "INT"
+    }
+  }
+}

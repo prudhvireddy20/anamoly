@@ -1,0 +1,28 @@
+{
+  "parser_type": "key_value",
+  "field_map": {
+    "duration": "dur",
+    "protocol": "proto",
+    "action": "state",
+    "src_packets": "spkts",
+    "dst_packets": "dpkts",
+    "src_bytes": "sbytes",
+    "dst_bytes": "dbytes",
+    "rtt_ms": "tcprtt"
+  },
+  "defaults": {
+    "state": "CON"
+  },
+  "value_maps": {
+    "proto": {
+      "6": "tcp",
+      "17": "udp"
+    },
+    "state": {
+      "ALLOW": "CON",
+      "ACCEPT": "CON",
+      "DENY": "INT",
+      "DROP": "INT"
+    }
+  }
+}
