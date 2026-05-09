@@ -1,6 +1,6 @@
-# LSTM Log Analysis Dashboard
+# SOC Anomaly Analytics Platform
 
-This project now includes a Streamlit dashboard to analyze uploaded logs with your trained LSTM model.
+This project includes a Streamlit SOC-style dashboard to analyze uploaded logs with your trained LSTM model, parse raw firewall/application logs, and support analyst triage workflows.
 
 ## 1. Use the local virtual environment
 
@@ -40,6 +40,27 @@ Dashboard output:
 - predicted label (`Anomaly` / `Normal`)
 - aggregate counts and bar chart
 - downloadable results CSV
+
+## SOC dashboard architecture
+
+- `app.py`: Streamlit SOC workspace, ingestion, filters, triage workflow, exports
+- `log_orchestrator.py`: raw-log parsers and semantic decoders
+- `soc_analytics.py`: severity scoring, drift, ROC/PR, threat intel matching, report payloads
+- `soc_charts.py`: reusable Plotly visualization components
+
+## SOC analytics features
+
+- KPI panels for events, anomalies, anomaly rate, severity, and mean score
+- Interactive anomaly timeline
+- Severity and feature heatmaps
+- ROC and precision-recall curves when uploaded data includes `label`
+- Drift monitoring against previous analyzed batch or current-batch split
+- Threat intelligence panel based on local indicator rules
+- Attack pattern Sankey flow (`proto -> state -> severity`)
+- Real-time alert feed with optional auto-refresh
+- Analyst workflow with alert selection, triage status, notes/comments
+- Exportable CSV and JSON investigation reports
+- Dark-mode SOC theme
 
 ## Log integration options
 

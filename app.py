@@ -16,6 +16,25 @@ from log_orchestrator import (
     decode_logs_with_orchestrator,
     load_decoder_spec_from_json,
 )
+from soc_analytics import (
+    SEVERITY_ORDER,
+    add_security_enrichment,
+    apply_filters,
+    build_report_payload,
+    compute_drift,
+    compute_kpis,
+    compute_roc_pr,
+    threat_intel_findings,
+)
+from soc_charts import (
+    anomaly_timeline,
+    attack_pattern_sankey,
+    drift_bar,
+    feature_correlation_heatmap,
+    roc_pr_curves,
+    severity_heatmap,
+    threat_intel_bar,
+)
 
 
 AUTH_FEATURES: List[str] = [
@@ -237,6 +256,116 @@ def render_summary(results: pd.DataFrame):
     st.bar_chart(summary.set_index("class"))
 
 
+def apply_soc_theme():
+    st.markdown(
+        """
+        <style>
+        .stApp {
+            background: #070b12;
+            color: #d7dde8;
+        }
+        [data-testid="stSidebar"] {
+            background: #0b111c;
+            border-right: 1px solid #1f2a3a;
+        }
+        [data-testid="stMetric"] {
+            background: #0d1420;
+            border: 1px solid #203047;
+            border-radius: 8px;
+            padding: 14px 16px;
+        }
+        div[data-testid="stMetricValue"] {
+            color: #f8fafc;
+        }
+        .soc-header {
+            border-bottom: 1px solid #1f2a3a;
+            padding-bottom: 12px;
+            margin-bottom: 14px;
+        }
+        .soc-subtle {
+            color: #8ea0b8;
+            font-size: 0.92rem;
+        }
+        .alert-row {
+            border: 1px solid #26354d;
+            border-radius: 8px;
+            padding: 10px 12px;
+            margin-bottom: 8px;
+            background: #0d1420;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def init_state():
+    st.session_state.setdefault("analysis_results", None)
+    st.session_state.setdefault("drift_baseline", None)
+    st.session_state.setdefault("analyst_notes", {})
+    st.session_state.setdefault("investigation_status", {})
+
+
+def render_kpis(df: pd.DataFrame):
+    kpis = compute_kpis(df)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    c1.metric("Events", f"{kpis['total']:,}")
+    c2.metric("Anomalies", f"{kpis['anomalies']:,}")
+    c3.metric("Anomaly Rate", f"{kpis['anomaly_rate']:.1f}%")
+    c4.metric("Critical", f"{kpis['critical']:,}")
+    c5.metric("High", f"{kpis['high']:,}")
+    c6.metric("Mean Score", f"{kpis['avg_score']:.2f}")
+
+
+def render_live_alert_feed(df: pd.DataFrame):
+    st.subheader("Real-Time Alert Feed")
+    feed = df[df["severity"].isin(["Critical", "High", "Medium"])].sort_values(
+        ["severity_score", "event_time"], ascending=[False, False]
+    )
+    if feed.empty:
+        st.info("No active anomaly alerts in the current view.")
+        return
+    for _, row in feed.head(10).iterrows():
+        st.markdown(
+            f"""
+            <div class="alert-row">
+                <strong>{row['alert_id']}</strong> · {row['severity']} · score {row['severity_score']}
+                <div class="soc-subtle">{row.get('recommended_action', 'Review')}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def render_filters(df: pd.DataFrame) -> pd.DataFrame:
+    with st.sidebar:
+        st.subheader("SOC Filters")
+        severities = st.multiselect(
+            "Severity",
+            options=SEVERITY_ORDER,
+            default=[s for s in SEVERITY_ORDER if s != "Normal"],
+        )
+        predictions = st.multiselect(
+            "Prediction",
+            options=sorted(df["prediction"].astype(str).unique().tolist()) if "prediction" in df else [],
+            default=sorted(df["prediction"].astype(str).unique().tolist()) if "prediction" in df else [],
+        )
+        proto_options = sorted(df["proto"].astype(str).dropna().unique().tolist()) if "proto" in df else []
+        state_options = sorted(df["state"].astype(str).dropna().unique().tolist()) if "state" in df else []
+        protos = st.multiselect("Protocol", proto_options)
+        states = st.multiselect("State", state_options)
+        score_range = st.slider("Anomaly Score", 0.0, 1.0, (0.0, 1.0), 0.01)
+    return apply_filters(df, severities, predictions, protos, states, score_range)
+
+
+def apply_investigation_state(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    statuses = st.session_state.get("investigation_status", {})
+    if statuses:
+        out["triage_status"] = out["alert_id"].map(statuses).fillna(out["triage_status"])
+    return out
+
+
 def render_decoder_meta(meta: Dict):
     st.subheader("Orchestrator Parse Summary")
     c1, c2, c3 = st.columns(3)
@@ -268,9 +397,19 @@ def render_decoder_meta(meta: Dict):
 
 
 def main():
-    st.set_page_config(page_title="UNSW-NB15 LSTM Dashboard", layout="wide")
-    st.title("Network Log Anomaly Dashboard")
-    st.caption("Upload logs, run LSTM inference, and review anomaly predictions.")
+    st.set_page_config(page_title="SOC Anomaly Analytics", layout="wide", initial_sidebar_state="expanded")
+    apply_soc_theme()
+    init_state()
+
+    st.markdown(
+        """
+        <div class="soc-header">
+            <h1>SOC Anomaly Analytics Platform</h1>
+            <div class="soc-subtle">LSTM-driven network anomaly detection, decoder orchestration, drift monitoring, and analyst triage.</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     metadata = load_metadata()
     model_path = find_model_path_optional()
@@ -286,7 +425,7 @@ def main():
             model_mode = False
 
     with st.sidebar:
-        st.subheader("Model Setup")
+        st.subheader("Operations")
         if model_mode and model_path is not None:
             st.success("Mode: Trained LSTM")
             st.write(f"Model: `{model_path.name}`")
@@ -299,6 +438,14 @@ def main():
             st.caption("Upload logs and get statistical anomaly scoring until model files are added.")
             if scaler_error:
                 st.caption(f"Reason switched to demo mode: {scaler_error}")
+
+        live_refresh = st.toggle("Live dashboard refresh", value=False)
+        refresh_seconds = st.slider("Refresh interval", 10, 120, 30, 5)
+        if live_refresh:
+            st.markdown(
+                f'<meta http-equiv="refresh" content="{refresh_seconds}">',
+                unsafe_allow_html=True,
+            )
 
         if model_mode:
             threshold = st.slider(
@@ -320,126 +467,196 @@ def main():
                 help="Top X% highest-score rows are marked as anomalies in demo mode.",
             )
 
-    st.subheader("Log Integration")
-    source_mode = st.radio(
-        "Input source",
-        options=[
-            "Structured CSV (already mapped to model features)",
-            "Raw Firewall/Application Logs (orchestrator + decoders)",
-        ],
+    ingest, overview, detection, drift, intel, investigation = st.tabs(
+        ["Ingest", "Overview", "Detection", "Drift", "Threat Intel", "Investigation"]
     )
 
     input_df: Optional[pd.DataFrame] = None
 
-    if source_mode == "Structured CSV (already mapped to model features)":
-        uploaded = st.file_uploader("Upload logs CSV", type=["csv"], key="structured_csv")
-        if not uploaded:
-            st.info("Upload a CSV containing the required feature columns to start analysis.")
-            st.code(", ".join(AUTH_FEATURES), language="text")
-            return
-        try:
-            input_df = pd.read_csv(uploaded)
-        except Exception as exc:
-            st.error(f"Could not read uploaded CSV: {exc}")
-            return
-    else:
-        decoder_name = st.selectbox(
-            "Decoder",
+    with ingest:
+        st.subheader("Log Integration")
+        source_mode = st.radio(
+            "Input source",
             options=[
-                "auto",
-                "firewall_common",
-                "application_common",
-                "key_value",
-                "json_lines",
-                "csv",
-                "custom",
+                "Structured CSV (already mapped to model features)",
+                "Raw Firewall/Application Logs (orchestrator + decoders)",
             ],
-            help=(
-                "auto: parser auto-detection + semantic normalization\n"
-                "firewall_common: firewall semantics mapped to trained features\n"
-                "application_common: application semantics mapped to trained features\n"
-                "key_value: lines like proto=tcp state=CON sbytes=120 ...\n"
-                "json_lines: one JSON object per line\n"
-                "csv: raw CSV with arbitrary column names\n"
-                "custom: upload decoder JSON with field_map/value_maps"
-            ),
+            horizontal=True,
         )
 
-        custom_decoder_spec = None
-        if decoder_name == "custom":
-            decoder_file = st.file_uploader(
-                "Upload custom decoder JSON",
-                type=["json"],
-                key="custom_decoder_json",
+        if source_mode == "Structured CSV (already mapped to model features)":
+            uploaded = st.file_uploader("Upload logs CSV", type=["csv"], key="structured_csv")
+            if uploaded:
+                try:
+                    input_df = pd.read_csv(uploaded)
+                except Exception as exc:
+                    st.error(f"Could not read uploaded CSV: {exc}")
+                    input_df = None
+            else:
+                st.info("Upload a CSV containing the trained feature columns to start analysis.")
+                st.code(", ".join(AUTH_FEATURES), language="text")
+        else:
+            decoder_name = st.selectbox(
+                "Decoder",
+                options=[
+                    "auto",
+                    "firewall_common",
+                    "application_common",
+                    "key_value",
+                    "json_lines",
+                    "csv",
+                    "custom",
+                ],
+                help="Use custom when your log field names need explicit semantic mapping.",
             )
-            if not decoder_file:
-                st.info("Upload a custom decoder JSON file to continue.")
-                return
-            try:
-                custom_decoder_spec = load_decoder_spec_from_json(
-                    decoder_file.getvalue().decode("utf-8", errors="replace")
+
+            custom_decoder_spec = None
+            if decoder_name == "custom":
+                decoder_file = st.file_uploader(
+                    "Upload custom decoder JSON",
+                    type=["json"],
+                    key="custom_decoder_json",
                 )
-            except Exception as exc:
-                st.error(f"Invalid decoder spec: {exc}")
-                return
-            st.caption("Decoder JSON loaded successfully.")
+                if decoder_file:
+                    try:
+                        custom_decoder_spec = load_decoder_spec_from_json(
+                            decoder_file.getvalue().decode("utf-8", errors="replace")
+                        )
+                        st.caption("Decoder JSON loaded successfully.")
+                    except Exception as exc:
+                        st.error(f"Invalid decoder spec: {exc}")
+                        custom_decoder_spec = None
+                else:
+                    st.info("Upload a custom decoder JSON file to continue.")
 
-        raw_logs_file = st.file_uploader(
-            "Upload firewall/app raw logs",
-            type=["txt", "log", "json", "csv"],
-            key="raw_logs_file",
-        )
-        if not raw_logs_file:
-            st.info("Upload raw logs to parse with the orchestrator.")
-            return
-
-        try:
-            input_df, parse_meta = decode_logs_with_orchestrator(
-                raw_logs_file.getvalue(),
-                decoder_name=decoder_name,
-                custom_decoder_spec=custom_decoder_spec,
+            raw_logs_file = st.file_uploader(
+                "Upload firewall/app raw logs",
+                type=["txt", "log", "json", "csv"],
+                key="raw_logs_file",
             )
-            render_decoder_meta(parse_meta)
-        except Exception as exc:
-            st.error(f"Log parsing failed: {exc}")
-            return
+            if raw_logs_file and (decoder_name != "custom" or custom_decoder_spec is not None):
+                try:
+                    input_df, parse_meta = decode_logs_with_orchestrator(
+                        raw_logs_file.getvalue(),
+                        decoder_name=decoder_name,
+                        custom_decoder_spec=custom_decoder_spec,
+                    )
+                    render_decoder_meta(parse_meta)
+                except Exception as exc:
+                    st.error(f"Log parsing failed: {exc}")
+                    input_df = None
+            elif not raw_logs_file:
+                st.info("Upload raw logs to parse with the orchestrator.")
 
-    if input_df is None or len(input_df) == 0:
-        st.error("No records available after parsing.")
+        if input_df is not None and len(input_df) > 0:
+            st.write(f"Rows ready for analysis: `{len(input_df)}`")
+            st.dataframe(input_df.head(20), use_container_width=True)
+
+            if st.button("Analyze Logs", type="primary"):
+                try:
+                    if model_mode and threshold is not None:
+                        results = run_inference(input_df, threshold=threshold)
+                    else:
+                        results = run_demo_inference(
+                            input_df, anomaly_percentile=float(demo_percentile)
+                        )
+                    enriched = add_security_enrichment(results)
+                    if st.session_state.analysis_results is not None:
+                        st.session_state.drift_baseline = st.session_state.analysis_results
+                    st.session_state.analysis_results = enriched
+                    st.success("Analysis complete. SOC views are updated.")
+                except Exception as exc:
+                    st.error(f"Inference failed: {exc}")
+
+    results = st.session_state.analysis_results
+    if results is None:
+        with overview:
+            st.info("Ingest logs and run analysis to populate the SOC workspace.")
         return
 
-    st.write(f"Rows ready for analysis: `{len(input_df)}`")
-    st.dataframe(input_df.head(10), use_container_width=True)
+    results = apply_investigation_state(results)
+    filtered = render_filters(results)
 
-    if st.button("Analyze Logs", type="primary"):
-        try:
-            if model_mode and threshold is not None:
-                results = run_inference(input_df, threshold=threshold)
-            else:
-                results = run_demo_inference(input_df, anomaly_percentile=float(demo_percentile))
-        except Exception as exc:
-            st.error(f"Inference failed: {exc}")
-            return
+    with overview:
+        render_kpis(filtered)
+        left, right = st.columns([2, 1])
+        with left:
+            st.plotly_chart(anomaly_timeline(filtered), use_container_width=True)
+        with right:
+            render_live_alert_feed(filtered)
+        st.subheader("High-Risk Queue")
+        st.dataframe(
+            filtered.sort_values("severity_score", ascending=False).head(100),
+            use_container_width=True,
+        )
 
-        if model_mode:
-            st.success("Analysis complete using trained LSTM.")
+    with detection:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.plotly_chart(severity_heatmap(filtered), use_container_width=True)
+        with c2:
+            st.plotly_chart(feature_correlation_heatmap(filtered), use_container_width=True)
+        roc_fig, pr_fig = roc_pr_curves(compute_roc_pr(filtered))
+        c3, c4 = st.columns(2)
+        with c3:
+            st.plotly_chart(roc_fig, use_container_width=True)
+        with c4:
+            st.plotly_chart(pr_fig, use_container_width=True)
+        st.plotly_chart(attack_pattern_sankey(filtered), use_container_width=True)
+
+    with drift:
+        drift_df = compute_drift(filtered, st.session_state.get("drift_baseline"))
+        st.plotly_chart(drift_bar(drift_df), use_container_width=True)
+        st.dataframe(drift_df, use_container_width=True)
+
+    with intel:
+        intel_df = threat_intel_findings(filtered)
+        st.plotly_chart(threat_intel_bar(intel_df), use_container_width=True)
+        st.dataframe(intel_df, use_container_width=True)
+
+    with investigation:
+        st.subheader("Analyst Investigation Workflow")
+        queue = filtered.sort_values("severity_score", ascending=False)
+        if queue.empty:
+            st.info("No alerts in the current filter.")
         else:
-            st.success("Analysis complete using demo statistical mode.")
-            st.info(
-                "Demo mode is for visualization/testing only. Add model artifacts for real LSTM predictions."
+            alert_id = st.selectbox("Alert", queue["alert_id"].tolist())
+            alert = queue[queue["alert_id"].eq(alert_id)].iloc[0]
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Severity", str(alert["severity"]))
+            c2.metric("Score", int(alert["severity_score"]))
+            c3.metric("Status", str(alert.get("triage_status", "New")))
+
+            st.dataframe(alert.to_frame("value"), use_container_width=True)
+            status = st.selectbox(
+                "Triage status",
+                ["New", "Investigating", "Benign", "Escalated", "Closed"],
+                index=["New", "Investigating", "Benign", "Escalated", "Closed"].index(
+                    st.session_state.investigation_status.get(alert_id, "New")
+                ),
             )
-        render_summary(results)
+            note = st.text_area(
+                "Analyst notes / comments",
+                value=st.session_state.analyst_notes.get(alert_id, ""),
+                height=160,
+            )
+            if st.button("Save Investigation Update"):
+                st.session_state.analyst_notes[alert_id] = note
+                st.session_state.investigation_status[alert_id] = status
+                st.success("Investigation update saved.")
 
-        st.subheader("Top High-Risk Logs")
-        high_risk = results.sort_values("anomaly_score", ascending=False).head(100)
-        st.dataframe(high_risk, use_container_width=True)
-
-        csv_bytes = results.to_csv(index=False).encode("utf-8")
+        st.subheader("Exportable Reports")
         st.download_button(
-            label="Download Full Results CSV",
-            data=csv_bytes,
-            file_name="anomaly_results.csv",
+            "Download Filtered CSV",
+            data=filtered.to_csv(index=False).encode("utf-8"),
+            file_name="soc_anomaly_results.csv",
             mime="text/csv",
+        )
+        st.download_button(
+            "Download Investigation Report JSON",
+            data=build_report_payload(filtered, st.session_state.analyst_notes).encode("utf-8"),
+            file_name="soc_investigation_report.json",
+            mime="application/json",
         )
 
 
